@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -14,18 +13,18 @@ import (
 const version = "0.1.2"
 
 func usage() {
-	fmt.Fprintf(os.Stderr, `gorun %s — compile-on-change runner for single-file Go programs
+	fmt.Fprintf(os.Stderr, `gorun %s — compile-on-change runner for Go programs
 
 Usage:
   gorun <script.go> [args...]
+  gorun <package-dir> [args...]
   gorun --clean              Remove all cached binaries
   gorun --list               List cached binaries
   gorun --version            Print version
 
 Cache:
   Binaries are cached at $GORUN_CACHE (default: ~/.cache/gorun).
-  Cache key is derived from the absolute path, mtime, and size of the
-  source file. When you edit the file, the next run recompiles automatically.
+  Each source path has one cached executable. Go decides when to rebuild it.
 
 Environment:
   GORUN_CACHE    Override cache directory
@@ -59,12 +58,6 @@ func main() {
 	src := args[0]
 	rest := args[1:]
 
-	if !strings.HasSuffix(src, ".go") {
-		fmt.Fprintf(os.Stderr, "gorun: %s is not a .go file\n", src)
-		os.Exit(1)
-	}
-
-	// Resolve absolute path for stable cache key
 	abs, err := filepath.Abs(src)
 	if err != nil {
 		die("resolving path: %v", err)
@@ -74,32 +67,56 @@ func main() {
 	if err != nil {
 		die("%v", err)
 	}
-
-	cacheDir := cacheDir()
-	bin := cachePath(cacheDir, abs, info)
-
-	if _, err := os.Stat(bin); err != nil {
-		// Compile
-		if err := os.MkdirAll(cacheDir, 0755); err != nil {
-			die("creating cache dir: %v", err)
+	dir := ""
+	target := abs
+	if info.IsDir() {
+		// Go locates the module through the build directory's parents.
+		abs, err = filepath.EvalSymlinks(abs)
+		if err != nil {
+			die("%v", err)
 		}
-
-		buildArgs := []string{"build", "-o", bin}
-		if flags := os.Getenv("GORUN_FLAGS"); flags != "" {
-			buildArgs = append(buildArgs, strings.Fields(flags)...)
-		}
-		buildArgs = append(buildArgs, abs)
-
-		cmd := exec.Command("go", buildArgs...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
-			// Clean up partial binary
-			os.Remove(bin)
-			die("build failed: %v", err)
-		}
+		dir, target = abs, "."
+	} else if !strings.HasSuffix(src, ".go") {
+		die("%s is not a .go file or package directory", src)
 	}
 
+	cache, err := filepath.Abs(cacheDir())
+	if err != nil {
+		die("resolving cache dir: %v", err)
+	}
+	if err := os.MkdirAll(cache, 0755); err != nil {
+		die("creating cache dir: %v", err)
+	}
+	lock, err := os.Open(cache)
+	if err != nil {
+		die("opening cache dir: %v", err)
+	}
+	defer lock.Close()
+	// Go may copy the output in place. Hold the lock through exec, which closes it.
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX)
+		if err != syscall.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		die("locking cache dir: %v", err)
+	}
+
+	bin := cachePath(cache, abs)
+	buildArgs := []string{"build", "-buildmode=exe", "-o", bin}
+	buildArgs = append(buildArgs, strings.Fields(os.Getenv("GORUN_FLAGS"))...)
+	cmd := exec.Command("go", append(buildArgs, target)...)
+	cmd.Dir = dir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		die("build failed: %v", err)
+	}
+	run(bin, rest, lock)
+}
+
+func run(bin string, rest []string, lock *os.File) {
 	// Exec replaces this process — no child process overhead
 	execErr := syscall.Exec(bin, append([]string{bin}, rest...), os.Environ())
 	// If exec fails (shouldn't happen), fall back to cmd
@@ -108,7 +125,12 @@ func main() {
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+		err := cmd.Start()
+		lock.Close()
+		if err == nil {
+			err = cmd.Wait()
+		}
+		if err != nil {
 			if exit, ok := err.(*exec.ExitError); ok {
 				os.Exit(exit.ExitCode())
 			}
@@ -117,19 +139,10 @@ func main() {
 	}
 }
 
-// cachePath builds a deterministic binary path from source path + mtime + size.
-// Format: <cache>/<short-hash>-<basename>
-// The hash covers abs path + mtime + size so any change triggers recompile.
-func cachePath(cacheDir, abs string, info os.FileInfo) string {
-	mtime := strconv.FormatInt(info.ModTime().UnixNano(), 36)
-	size := strconv.FormatInt(info.Size(), 36)
-	key := abs + "\x00" + mtime + "\x00" + size
-
-	h := sha1.Sum([]byte(key))
-	short := fmt.Sprintf("%x", h[:6])
-
+func cachePath(cacheDir, abs string) string {
+	h := sha1.Sum([]byte(abs))
 	base := strings.TrimSuffix(filepath.Base(abs), ".go")
-	return filepath.Join(cacheDir, short+"-"+base)
+	return filepath.Join(cacheDir, fmt.Sprintf("%x-%s", h[:8], base))
 }
 
 func cacheDir() string {
